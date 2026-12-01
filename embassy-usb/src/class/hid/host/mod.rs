@@ -42,6 +42,12 @@ pub struct HidInfo {
     pub interrupt_in_mps: u16,
     /// Interrupt IN polling interval (from endpoint descriptor).
     pub interrupt_in_interval: u8,
+    /// Interrupt OUT endpoint address (raw, with direction bit).
+    pub interrupt_out_ep: u8,
+    /// Interrupt OUT max packet size.
+    pub interrupt_out_mps: u16,
+    /// Interrupt OUT polling interval (from endpoint descriptor).
+    pub interrupt_out_interval: u8,
     /// Length of the HID Report Descriptor in bytes (from the HID class descriptor).
     /// Pass this to [`HidHost::fetch_report_descriptor`] as the buffer size.
     pub report_descriptor_len: u16,
@@ -83,20 +89,31 @@ pub fn find_hid(config_desc: &[u8]) -> Option<HidInfo> {
             })
             .unwrap_or(0);
 
-        let ep = iface
-            .iter_endpoints()
-            .find(|ep| ep.transfer_type() == TRANSFER_INTERRUPT && ep.is_in())?;
-        if ep.additional_transactions() != 0 {
-            return None;
+        let mut in_ep: Option<(u8, u16, u8)> = None;
+        let mut out_ep: Option<(u8, u16, u8)> = None;
+
+        for ep in iface.iter_endpoints() {
+            if ep.transfer_type() == TRANSFER_INTERRUPT {
+                if ep.is_in() {
+                    in_ep = Some((ep.endpoint_address, ep.max_packet_size, ep.interval));
+                } else {
+                    out_ep = Some((ep.endpoint_address, ep.max_packet_size, ep.interval));
+                }
+            }
         }
 
-        return Some(HidInfo {
-            interface_number: iface.interface_number,
-            interrupt_in_ep: ep.endpoint_address,
-            interrupt_in_mps: ep.packet_size(),
-            interrupt_in_interval: ep.interval,
-            report_descriptor_len: report_desc_len,
-        });
+        if let (Some((in_addr, in_mps, in_interval)), Some((out_addr, out_mps, out_interval))) = (in_ep, out_ep) {
+            return Some(HidInfo {
+                interface_number: iface.interface_number,
+                interrupt_in_ep: in_addr,
+                interrupt_in_mps: in_mps,
+                interrupt_in_interval: in_interval,
+                interrupt_out_ep: out_addr,
+                interrupt_out_mps: out_mps,
+                interrupt_out_interval: out_interval,
+                report_descriptor_len: report_desc_len,
+            });
+        }
     }
 
     None
@@ -138,6 +155,7 @@ impl core::error::Error for HidError {}
 pub struct HidHost<'d, A: UsbHostAllocator<'d>> {
     ctrl_ch: A::Pipe<pipe::Control, pipe::InOut>,
     in_ch: A::Pipe<pipe::Interrupt, pipe::In>,
+    out_ch: A::Pipe<pipe::Interrupt, pipe::Out>,
     interface: u8,
     report_descriptor_len: u16,
     _phantom: core::marker::PhantomData<&'d ()>,
@@ -169,6 +187,13 @@ impl<'d, A: UsbHostAllocator<'d>> HidHost<'d, A> {
             EndpointInterval::from_b_interval(enum_info.speed(), EndpointType::Interrupt, info.interrupt_in_interval),
         );
 
+        let out_ep_info = EndpointInfo::new(
+            EndpointAddress::from_parts((info.interrupt_out_ep & 0x0F) as usize, UsbDirection::Out),
+            EndpointType::Interrupt,
+            info.interrupt_out_mps,
+            EndpointInterval::from_b_interval(enum_info.speed(), EndpointType::Interrupt, info.interrupt_out_interval),
+        );
+
         let device_address = enum_info.device_address;
         let split = enum_info.split();
 
@@ -178,10 +203,14 @@ impl<'d, A: UsbHostAllocator<'d>> HidHost<'d, A> {
         let in_ch = alloc
             .alloc_pipe::<pipe::Interrupt, pipe::In>(device_address, &in_ep_info, split)
             .map_err(|_| HidError::NoPipe)?;
+        let out_ch = alloc
+            .alloc_pipe::<pipe::Interrupt, pipe::Out>(device_address, &out_ep_info, split)
+            .map_err(|_| HidError::NoPipe)?;
 
         Ok(Self {
             ctrl_ch,
             in_ch,
+            out_ch,
             interface: info.interface_number,
             report_descriptor_len: info.report_descriptor_len,
             _phantom: core::marker::PhantomData,
@@ -240,6 +269,12 @@ impl<'d, A: UsbHostAllocator<'d>> HidHost<'d, A> {
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, HidError> {
         let n = self.in_ch.request_in(buf).await?;
         Ok(n)
+    }
+
+    /// Write a raw output report to the interrupt OUT endpoint.
+    pub async fn write(&mut self, buf: &[u8]) -> Result<(), HidError> {
+        self.out_ch.request_out(buf, false).await?;
+        Ok(())
     }
 
     /// Read and parse a boot-protocol keyboard report.

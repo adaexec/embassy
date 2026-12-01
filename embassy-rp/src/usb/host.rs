@@ -1356,7 +1356,7 @@ impl<'d, T: SealedHostInstance, E: pipe::Type, D: pipe::Direction> Channel<'d, T
     /// Set DATA OUT transaction and copy data to buffer
     /// Returns count of copied bytes
     fn set_data_out(&mut self, data: &[u8], pid: bool) -> usize {
-        assert!(E::ep_type() != EndpointType::Interrupt);
+        // assert!(E::ep_type() != EndpointType::Interrupt);
         let pid = if E::ep_type() == EndpointType::Isochronous {
             false
         } else {
